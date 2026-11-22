@@ -1,0 +1,14 @@
+{
+  "name": "receiptvalet-relay",
+  "version": "1.0.0",
+  "description": "Encrypted forward-to-address relay for Receipt Valet",
+  "main": "src/worker.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@hpke/core": "^1.10.1"
+  },
+  "private": true,
+  "type": "module"
+}

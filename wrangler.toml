@@ -1,0 +1,58 @@
+# Deployment settings for the relay Worker (used by `npx wrangler deploy`).
+# Deployed Nov 14, 2026; deployed again Nov 22, 2026 with the /read route and the rate limit (written Nov 21). Keys checked against Cloudflare's Wrangler configuration docs on Nov 14, 2026
+# (routes/custom_domain, r2_buckets, limits.cpu_ms, observability, addresses); [triggers] not re-checked.
+name = "receiptvalet-relay"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+# The phone talks to https://api.receiptvalet.email. The bare domain serves the privacy page
+# (https://receiptvalet.email/privacy; added Nov 22, 2026).
+routes = [
+  { pattern = "api.receiptvalet.email", custom_domain = true },
+  { pattern = "receiptvalet.email", custom_domain = true },
+]
+
+# Mail to ANY address on the domain is handed to this Worker (the Worker itself bounces addresses
+# nobody registered). Wrangler creates the Email Routing catch-all rule from this line; it needs
+# Wrangler 4.113.0 or later, and Email Routing must already be switched on for the domain
+# (dashboard, once: it adds the MX records). Catch-all works on the apex domain only, which this is.
+addresses = ["*@receiptvalet.email"]
+
+[vars]
+DOMAIN = "receiptvalet.email"
+# Where this folder's code is published (public since Nov 22, 2026). The privacy page links to it.
+SOURCE_URL = "https://github.com/deanolsen-ops/receiptvalet-relay"
+
+# INVITE_CODE is a secret and is never written in a file:
+#   npx wrangler secret put INVITE_CODE
+# ANTHROPIC_API_KEY is a secret too (the key Claude's reads are billed to; make it in its own
+# Console workspace with a monthly spend limit). Without it, POST /read answers "claude_not_configured".
+#   npx wrangler secret put ANTHROPIC_API_KEY
+
+# Guesses at the invite code are slowed down: 5 attempts a minute from one network address.
+# Syntax from Cloudflare's rate-limit binding page, read Nov 21, 2026 (needs Wrangler 4.36.0 or later;
+# the period must be 10 or 60 seconds; namespace_id is any whole number unique in the account).
+[[ratelimits]]
+name = "REGISTER_LIMITER"
+namespace_id = "1001"
+
+  [ratelimits.simple]
+  limit = 5
+  period = 60
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "receiptvalet-relay"
+
+# Daily clean-up of mail nobody collected within 7 days (09:17 UTC).
+[triggers]
+crons = ["17 9 * * *"]
+
+# Encrypting a 15 MiB message took about 35 ms in a local test; Workers Free allows 10 ms.
+[limits]
+cpu_ms = 30000
+
+# No request or message logging. This must be stated: for new Workers Cloudflare turns log
+# storage ON unless told otherwise (checked in the Wrangler configuration docs, Nov 14, 2026).
+[observability]
+enabled = false
