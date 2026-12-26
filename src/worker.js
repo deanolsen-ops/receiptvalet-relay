@@ -7,7 +7,7 @@
 //   3. The phone lists, downloads and deletes its ciphertexts (GET/DELETE /inbox…), and decrypts
 //      them with the private key, which never leaves the phone.
 //   4. A registered phone can have a receipt read by Claude (POST /read). The phone builds the
-//      request; the Worker fixes the model and the length of the answer, adds the operator's
+//      request; the Worker fixes the model, its effort and the length of the answer, adds the operator's
 //      Anthropic key, passes Anthropic's answer back, and counts what the read cost.
 //   5. Anyone can read the privacy page (GET /privacy; its words are in privacy.js).
 //
@@ -43,17 +43,25 @@ export const PUBLIC_KEY_BYTES = 65;
 
 // Claude through the relay (decided with Dean, Nov 21, 2026).
 /** The model every read uses, whatever the phone asked for. */
-export const CLAUDE_MODEL = "claude-sonnet-5-5";
-/** The longest answer a read may get, whatever the phone asked for. */
-export const CLAUDE_MAX_TOKENS = 600;
+export const CLAUDE_MODEL = "claude-sonnet-5-6";
+/** How hard the model thinks before it answers. Sonnet 5.6 always thinks (Sonnet 5.5 did not for
+ *  these requests), the thinking is billed as output, and "low" is the least there is: a receipt
+ *  is a simple read. Set here, whatever the phone asked for. (Dec 26, 2026) */
+export const CLAUDE_EFFORT = "low";
+/** The longest answer a read may get, whatever the phone asked for. The thinking counts toward
+ *  it, so it must leave room for the thinking AND the values, or the answer stops before the
+ *  values. It was 600 for Sonnet 5.5, which did not think. A ceiling, not a cost: a read is
+ *  charged what it used. First value for Sonnet 5.6, to be set from measured reads. */
+export const CLAUDE_MAX_TOKENS = 4000;
 /** Bytes of request the phone may send (a 1600-pixel picture in base64 is under 1 MB). */
 export const MAX_READ_BYTES = 3 * 1024 * 1024;
 /** $2 a month for all phones together, in millionths of a dollar. */
 export const MONTHLY_CAP_MICRODOLLARS = 2_000_000;
 /** Reads a month for one address. */
 export const READS_PER_PHONE = 60;
-/** $2 per million input tokens and $10 per million output tokens (price lists read Nov 21, 2026;
- *  check Anthropic's own pricing page when the model changes). In millionths of a dollar per token. */
+/** $2 per million input tokens and $10 per million output tokens (Sonnet 5.6, the same as
+ *  Sonnet 5.5; Anthropic's model page read Dec 26, 2026; check it again when the model changes).
+ *  In millionths of a dollar per token. */
 export const INPUT_MICRODOLLARS_PER_TOKEN = 2;
 export const OUTPUT_MICRODOLLARS_PER_TOKEN = 10;
 /** Charged when an answer arrives without its token counts, so that such reads are not free. */
@@ -285,7 +293,7 @@ async function unregister(env, local) {
 /**
  * The request the phone built, reduced to what reading a receipt needs; null if it is anything else.
  * Kept: the system text, at most one ordinary tool, and one user message made of text and pictures
- * sent as data. Set here, whatever the phone sent: the model and the length of the answer.
+ * sent as data. Set here, whatever the phone sent: the model, its effort and the length of the answer.
  * Dropped: everything else (a forced tool choice, streaming, thinking, and so on).
  * Refused: tools that Anthropic runs itself (they have a `type`: web search, code; they cost extra),
  * pictures given as a web address, documents, and more than one message.
@@ -310,7 +318,12 @@ export function policedRequest(body) {
     if (block.type === "image" && block.source?.type === "base64") continue;
     return null;
   }
-  const out = { model: CLAUDE_MODEL, max_tokens: CLAUDE_MAX_TOKENS, messages: [{ role: "user", content: message.content }] };
+  const out = {
+    model: CLAUDE_MODEL,
+    max_tokens: CLAUDE_MAX_TOKENS,
+    output_config: { effort: CLAUDE_EFFORT },
+    messages: [{ role: "user", content: message.content }],
+  };
   if (system !== undefined) out.system = system;
   if (tools !== undefined) out.tools = tools;
   return out;
