@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
 import worker, {
-  CLAUDE_MAX_TOKENS, CLAUDE_MODEL, HPKE_INFO, MAX_MESSAGE_BYTES, MAX_READ_BYTES, MONTHLY_CAP_MICRODOLLARS, PUBLIC_KEY_BYTES,
+  CLAUDE_EFFORT, CLAUDE_MAX_TOKENS, CLAUDE_MODEL, HPKE_INFO, MAX_MESSAGE_BYTES, MAX_READ_BYTES, MONTHLY_CAP_MICRODOLLARS, PUBLIC_KEY_BYTES,
   READS_PER_PHONE, RETENTION_MS, UNCOUNTED_READ_MICRODOLLARS, cleanName, costMicrodollars, localPart, monthOf, policedRequest, seal,
 } from "../src/worker.js";
 import { CONTACT, OPERATOR, PRIVACY_EFFECTIVE, privacyPage } from "../src/privacy.js";
@@ -315,11 +315,11 @@ async function stored(env, key) {
   return object ? JSON.parse(await object.text()) : null;
 }
 
-test("a registered phone's receipt is read by Claude: the Worker sets the model, the answer's length and the key", async () => {
+test("a registered phone's receipt is read by Claude: the Worker sets the model, its effort, the answer's length and the key", async () => {
   const env = claudeEnv();
   const { token, local } = await registeredPhone(env);
   await withAnthropic(answering(CLAUDE_ANSWER), async (calls) => {
-    const reply = await call(env, "POST", "/read", { token, body: readRequest({ tool_choice: { type: "any" }, stream: true }) });
+    const reply = await call(env, "POST", "/read", { token, body: readRequest({ tool_choice: { type: "any" }, stream: true, output_config: { effort: "max" } }) });
     assert.equal(reply.status, 200);
     assert.equal(reply.headers.get("cache-control"), "no-store");
     const result = await reply.json();
@@ -334,7 +334,8 @@ test("a registered phone's receipt is read by Claude: the Worker sets the model,
     const sent = calls[0].body;
     assert.equal(sent.model, CLAUDE_MODEL, "the phone's choice of model is not used");
     assert.equal(sent.max_tokens, CLAUDE_MAX_TOKENS, "nor its length of answer");
-    assert.deepEqual(Object.keys(sent).sort(), ["max_tokens", "messages", "model", "system", "tools"], "tool_choice and stream are dropped");
+    assert.deepEqual(sent.output_config, { effort: CLAUDE_EFFORT }, "nor its effort");
+    assert.deepEqual(Object.keys(sent).sort(), ["max_tokens", "messages", "model", "output_config", "system", "tools"], "tool_choice and stream are dropped");
     assert.deepEqual(sent.messages, readRequest().messages);
     assert.deepEqual(sent.tools, readRequest().tools);
   });
@@ -393,7 +394,7 @@ test("only a receipt read is passed on: one user message of text and pictures, a
   ];
   for (const body of refused) assert.equal(policedRequest(body), null, JSON.stringify(body)?.slice(0, 80));
   // Without a system text or a tool it is still a read.
-  assert.deepEqual(Object.keys(policedRequest({ messages: readRequest().messages })).sort(), ["max_tokens", "messages", "model"]);
+  assert.deepEqual(Object.keys(policedRequest({ messages: readRequest().messages })).sort(), ["max_tokens", "messages", "model", "output_config"]);
 
   const env = claudeEnv();
   const { token } = await registeredPhone(env);
