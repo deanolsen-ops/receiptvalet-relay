@@ -5,7 +5,8 @@ import { test } from "node:test";
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
 import worker, {
   CLAUDE_EFFORT, CLAUDE_MAX_TOKENS, CLAUDE_MODEL, HPKE_INFO, MAX_MESSAGE_BYTES, MAX_READ_BYTES, MONTHLY_CAP_MICRODOLLARS, PUBLIC_KEY_BYTES,
-  READS_PER_PHONE, RETENTION_MS, UNCOUNTED_READ_MICRODOLLARS, cleanName, costMicrodollars, localPart, monthOf, policedRequest, seal,
+  BUDGET_ALERT_PERCENTS, PHONE_ALERT_READS,
+  READS_PER_PHONE, RETENTION_MS, UNCOUNTED_READ_MICRODOLLARS, alertsFor, cleanName, costMicrodollars, localPart, monthOf, policedRequest, seal,
 } from "../src/worker.js";
 import { CONTACT, OPERATOR, PRIVACY_EFFECTIVE, privacyPage } from "../src/privacy.js";
 
@@ -489,6 +490,114 @@ test("the daily clean-up deletes the per-address counts of months that are over 
   assert.deepEqual([...env.BUCKET.store.keys()].sort(), ["usage/2020-01/total", `usage/${month}/phone/olsen-abc234`, `usage/${month}/total`].sort());
 });
 
+// ---------------------------------------------------------------------------------------------
+// Alerts to the operator
+// ---------------------------------------------------------------------------------------------
+
+/** Stands for the send_email binding: keeps what was sent, or refuses as Cloudflare would. */
+function fakeAlerts(refuseWith) {
+  const sent = [];
+  return {
+    sent,
+    async send(message) {
+      if (refuseWith) throw Object.assign(new Error("refused"), { code: refuseWith });
+      sent.push(message);
+      return { messageId: "test" };
+    },
+  };
+}
+
+const OPERATOR_ADDRESS = "operator@example.com";
+
+test("each mark is reported once: 45 and 60 reads for one address, 50%, 80% and 100% of the month's budget", () => {
+  assert.deepEqual(PHONE_ALERT_READS, [45, READS_PER_PHONE]);
+  assert.deepEqual(BUDGET_ALERT_PERCENTS, [50, 80, 100]);
+  const at = (readsBefore, spentBefore, cost = 12_000) => alertsFor({
+    address: `olsen-abc234@${DOMAIN}`, month: "2027-01", readsBefore, readsAfter: readsBefore + 1,
+    spentBefore, spentAfter: spentBefore + cost, totalReads: 100,
+  });
+  assert.equal(at(10, 100_000).length, 0, "an ordinary read sends nothing");
+  assert.equal(at(43, 100_000).length, 0);
+  const near = at(44, 100_000);
+  assert.equal(near.length, 1);
+  assert.equal(near[0].subject, `Receipt Valet: olsen-abc234@${DOMAIN} has had 45 Claude reads this month`);
+  assert.ok(near[0].text.includes(`45 of its ${READS_PER_PHONE} Claude reads`));
+  assert.ok(near[0].text.includes("100 reads, $0.11 of $2.00 used"), near[0].text);
+  assert.equal(at(45, 100_000).length, 0, "not again at 46");
+  const full = at(READS_PER_PHONE - 1, 100_000);
+  assert.equal(full.length, 1);
+  assert.ok(full[0].subject.includes(`has used all ${READS_PER_PHONE} Claude reads`));
+
+  const half = MONTHLY_CAP_MICRODOLLARS / 2;
+  assert.equal(at(10, half - 12_000)[0].subject, "Receipt Valet: 50% of this month's budget for Claude is used");
+  assert.equal(at(10, half).length, 0, "not again on the next read");
+  assert.equal(at(10, MONTHLY_CAP_MICRODOLLARS * 0.8 - 1)[0].subject, "Receipt Valet: 80% of this month's budget for Claude is used");
+  assert.equal(at(10, MONTHLY_CAP_MICRODOLLARS - 1)[0].subject, "Receipt Valet: this month's budget for Claude is used up");
+  // One read can pass a mark of each kind: two emails.
+  assert.equal(at(44, half - 1).length, 2);
+});
+
+test("the alert email goes to the operator alone, holds counts and nothing of the receipt, and cannot fail a read", async () => {
+  const month = monthOf(Date.now());
+  const alerts = fakeAlerts();
+  const env = { ...claudeEnv(), ALERTS: alerts, ALERT_TO: OPERATOR_ADDRESS };
+  const phone = await registeredPhone(env);
+  await withAnthropic(answering(CLAUDE_ANSWER), async () => {
+    // An ordinary read: no email.
+    assert.equal((await call(env, "POST", "/read", { token: phone.token, body: readRequest() })).status, 200);
+    assert.equal(alerts.sent.length, 0);
+
+    // The 45th read of the month.
+    await env.BUCKET.put(`usage/${month}/phone/${phone.local}`, JSON.stringify({ reads: 44 }));
+    assert.equal((await call(env, "POST", "/read", { token: phone.token, body: readRequest() })).status, 200);
+    assert.equal(alerts.sent.length, 1);
+    const email = alerts.sent[0];
+    assert.equal(email.to, OPERATOR_ADDRESS);
+    assert.equal(email.from, `alerts@${DOMAIN}`);
+    assert.ok(email.subject.includes(`${phone.local}@${DOMAIN}`));
+    const everything = JSON.stringify(email);
+    for (const secret of [PICTURE, PAGE_TEXT, "Harlan", "772.5", CLAUDE_KEY, phone.token]) {
+      assert.ok(!everything.includes(secret), `the alert holds ${secret}`);
+    }
+    // Nothing more is stored than the two counts.
+    assert.deepEqual([...env.BUCKET.store.keys()].filter((k) => k.startsWith("usage/")).sort(),
+                     [`usage/${month}/phone/${phone.local}`, `usage/${month}/total`].sort());
+
+    // An email Cloudflare refuses does not undo or fail the read.
+    const refusing = { ...env, ALERTS: fakeAlerts("E_RECIPIENT_NOT_ALLOWED") };
+    await env.BUCKET.put(`usage/${month}/phone/${phone.local}`, JSON.stringify({ reads: 44 }));
+    const read = await call(refusing, "POST", "/read", { token: phone.token, body: readRequest() });
+    assert.equal(read.status, 200);
+    assert.equal((await read.json()).reads, 45);
+
+    // Without the binding (as before Dec 27, 2026) a read is as it was.
+    const without = claudeEnv();
+    const other = await registeredPhone(without);
+    await without.BUCKET.put(`usage/${month}/phone/${other.local}`, JSON.stringify({ reads: 44 }));
+    assert.equal((await call(without, "POST", "/read", { token: other.token, body: readRequest() })).status, 200);
+  });
+});
+
+test("the operator can try the alert email with the invite code, and nobody else can", async () => {
+  const alerts = fakeAlerts();
+  const env = { ...newEnv(), ALERTS: alerts, ALERT_TO: OPERATOR_ADDRESS };
+  const guess = await call(env, "POST", "/alert-test", { body: { invite: "guess" } });
+  assert.equal(guess.status, 403);
+  assert.equal(alerts.sent.length, 0);
+  const ok = await call(env, "POST", "/alert-test", { body: { invite: INVITE } });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { sent: true });
+  assert.equal(alerts.sent.length, 1);
+  assert.equal(alerts.sent[0].to, OPERATOR_ADDRESS);
+
+  // What Cloudflare said is passed back, so that the set-up can be put right.
+  const refused = await call({ ...env, ALERTS: fakeAlerts("E_SENDER_DOMAIN_NOT_CONFIGURED") }, "POST", "/alert-test", { body: { invite: INVITE } });
+  assert.equal(refused.status, 502);
+  assert.deepEqual(await refused.json(), { error: "alert_failed", kind: "E_SENDER_DOMAIN_NOT_CONFIGURED" });
+  const none = await call(newEnv(), "POST", "/alert-test", { body: { invite: INVITE } });
+  assert.deepEqual(await none.json(), { error: "alert_failed", kind: "alerts_not_configured" });
+});
+
 test("attempts to register are slowed down for one network address at a time", async () => {
   const counts = new Map();
   const limiter = { async limit({ key }) { counts.set(key, (counts.get(key) ?? 0) + 1); return { success: counts.get(key) <= 5 }; } };
@@ -540,6 +649,8 @@ test("the privacy page names the operator, what is stored, how long, and who els
     "a public encryption key", "the name you typed", "after 7 days", "keeps no logs",          // the address and its mail
     "Anthropic", "a picture of the receipt", "within 30 days", "enforce its usage policy",     // Claude
     "counts how many receipts each address has had read", "deleted after the month ends",       // what /read keeps
+    "sends the operator an email with that address, its count and the month's totals",          // the alerts (Dec 27, 2026)
+    "contains nothing from a receipt", "stays in the operator's mailbox",
     "loads the pictures in that email", "Cloudflare", "not directed at children",
     "no accounts, no advertising, no analytics and no tracking",
   ]) {
