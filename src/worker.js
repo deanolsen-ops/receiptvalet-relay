@@ -9,7 +9,8 @@
 //   4. A registered phone can have a receipt read by Claude (POST /read). The phone builds the
 //      request; the Worker fixes the model, its effort and the length of the answer, adds the operator's
 //      Anthropic key, passes Anthropic's answer back, and counts what the read cost.
-//   5. Anyone can read the privacy page (GET /privacy; its words are in privacy.js).
+//   5. Anyone can read the privacy page (GET /privacy; its words are in privacy.js) and watch
+//      the setup video (GET /setup-video; setupvideo.js), a file the operator put in the bucket.
 //   6. The operator is told by email when one address has had many reads in a month, or when the
 //      month's budget for Claude is running out (see "Alerts"). The email holds an address and
 //      counts, and nothing of a receipt.
@@ -32,6 +33,7 @@
 
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
 import { privacyPage } from "./privacy.js";
+import { CAPTIONS_KEY, CAPTIONS_PATH, VIDEO_KEY, VIDEO_PATH, setupVideoPage } from "./setupvideo.js";
 
 /** Bytes. Cloudflare's own ceiling is 25 MiB; ours is lower because the message and its ciphertext
  *  are both held in the Worker's 128 MB of memory while it is encrypted. */
@@ -515,6 +517,50 @@ async function readWithClaude(request, env, local, now) {
   return json({ answer, reads, readsLimit: READS_PER_PHONE });
 }
 
+/** The setup video's page (GET /setup-video): public, the same for everyone. It looks only at
+ *  whether a video and captions are in the bucket. */
+async function videoPage(env) {
+  const [video, captions] = await Promise.all([env.BUCKET.head(VIDEO_KEY), env.BUCKET.head(CAPTIONS_KEY)]);
+  return new Response(setupVideoPage({ hasVideo: video !== null, hasCaptions: captions !== null }), {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "public, max-age=300",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; media-src 'self'",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+/** One of the two public files of the setup video, straight from the bucket. A phone asks for a
+ *  video in pieces (a Range header) and plays it only when it is answered with 206 and the
+ *  piece's place in the whole; R2 reads the piece asked for (its Workers API reference, read
+ *  Dec 27, 2026: `range` takes the request's headers, and a missing or malformed Range reads the
+ *  whole object). Only these two fixed keys can be read this way: nothing of a receipt. */
+async function publicFile(request, env, key, type) {
+  let object;
+  try {
+    object = await env.BUCKET.get(key, { range: request.headers });
+  } catch {
+    return new Response(null, { status: 416 }); // a piece that is not in the file
+  }
+  if (object === null) return fail(404, "not_found");
+  const headers = new Headers({
+    "content-type": type,
+    "accept-ranges": "bytes",
+    "cache-control": "public, max-age=3600",
+    "x-content-type-options": "nosniff",
+  });
+  if (object.httpEtag) headers.set("etag", object.httpEtag);
+  const piece = object.range;
+  if (request.headers.has("range") && piece && Number.isInteger(piece.offset) && Number.isInteger(piece.length)) {
+    headers.set("content-range", `bytes ${piece.offset}-${piece.offset + piece.length - 1}/${object.size}`);
+    headers.set("content-length", String(piece.length));
+    return new Response(object.body, { status: 206, headers });
+  }
+  headers.set("content-length", String(object.size));
+  return new Response(object.body, { headers });
+}
+
 async function handleRequest(request, env) {
   const { pathname, hostname } = new URL(request.url);
   const method = request.method;
@@ -530,6 +576,10 @@ async function handleRequest(request, env) {
       },
     });
   }
+  // The setup video: its page, the video and its captions (see setupvideo.js).
+  if (pathname === "/setup-video" && method === "GET") return videoPage(env);
+  if (pathname === VIDEO_PATH && method === "GET") return publicFile(request, env, VIDEO_KEY, "video/mp4");
+  if (pathname === CAPTIONS_PATH && method === "GET") return publicFile(request, env, CAPTIONS_KEY, "text/vtt; charset=utf-8");
   // The bare domain has nothing else to show.
   if (pathname === "/" && method === "GET" && hostname === String(env.DOMAIN).toLowerCase()) {
     return new Response(null, { status: 302, headers: { location: "/privacy" } });
