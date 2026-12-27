@@ -22,6 +22,8 @@ addresses = ["*@receiptvalet.email"]
 DOMAIN = "receiptvalet.email"
 # Where this folder's code is published (public since Nov 22, 2026). The privacy page links to it.
 SOURCE_URL = "https://github.com/deanolsen-ops/receiptvalet-relay"
+# Where the alert emails go (the operator's address, the same one the privacy page gives as contact).
+ALERT_TO = "kdeanolsen@icloud.com"
 
 # INVITE_CODE is a secret and is never written in a file:
 #   npx wrangler secret put INVITE_CODE
@@ -39,6 +41,14 @@ namespace_id = "1001"
   [ratelimits.simple]
   limit = 5
   period = 60
+
+# Alert emails to the operator (added Dec 27, 2026): one address has had many reads in a month, or
+# the month's budget is running out. The binding can send to this ONE address and no other. The
+# address must first be verified in the dashboard (Compute > Email Service > Email Routing >
+# Destination Addresses). Syntax from Cloudflare's "send bindings" page, read Dec 27, 2026.
+[[send_email]]
+name = "ALERTS"
+destination_address = "kdeanolsen@icloud.com"
 
 [[r2_buckets]]
 binding = "BUCKET"
