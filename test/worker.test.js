@@ -9,6 +9,7 @@ import worker, {
   READS_PER_PHONE, RETENTION_MS, UNCOUNTED_READ_MICRODOLLARS, alertsFor, cleanName, costMicrodollars, localPart, monthOf, policedRequest, seal,
 } from "../src/worker.js";
 import { CONTACT, OPERATOR, PRIVACY_EFFECTIVE, privacyPage } from "../src/privacy.js";
+import { CAPTIONS_KEY, VIDEO_KEY, setupVideoPage } from "../src/setupvideo.js";
 
 const suite = new CipherSuite({ kem: new DhkemP256HkdfSha256(), kdf: new HkdfSha256(), aead: new Aes256Gcm() });
 const DOMAIN = "receiptvalet.email";
@@ -21,10 +22,19 @@ class FakeBucket {
     const bytes = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
     this.store.set(key, bytes);
   }
-  async get(key) {
+  async get(key, options = {}) {
     const bytes = this.store.get(key);
     if (!bytes) return null;
-    return { key, size: bytes.length, body: bytes, text: async () => new TextDecoder().decode(bytes) };
+    // As R2 does: a Range header in the headers handed over reads that piece only.
+    const asked = options.range instanceof Headers ? /^bytes=(\d+)-(\d*)$/.exec(options.range.get("range") ?? "") : null;
+    if (asked) {
+      const offset = Number(asked[1]);
+      if (offset >= bytes.length) throw new Error("range not satisfiable");
+      const end = asked[2] === "" ? bytes.length - 1 : Math.min(Number(asked[2]), bytes.length - 1);
+      const piece = bytes.slice(offset, end + 1);
+      return { key, size: bytes.length, body: piece, range: { offset, length: piece.length }, httpEtag: '"fake"' };
+    }
+    return { key, size: bytes.length, body: bytes, httpEtag: '"fake"', text: async () => new TextDecoder().decode(bytes) };
   }
   async head(key) {
     return this.store.has(key) ? { key, size: this.store.get(key).length } : null;
@@ -665,4 +675,77 @@ test("the privacy page names the operator, what is stored, how long, and who els
   assert.ok(linked.includes('<a href="https://github.com/example/receiptvalet-relay">'));
   assert.ok(!privacyPage('javascript:alert(1)').includes("published"));
   assert.ok(!privacyPage('https://x.example/"><script>').includes("<script>"));
+});
+
+// ---------------------------------------------------------------------------------------------
+// The setup video (GET /setup-video, /setup-video.mp4, /setup-video.vtt)
+// ---------------------------------------------------------------------------------------------
+
+function fetchWith(env, url, headers = {}) {
+  return worker.fetch(new Request(url, { headers }), env);
+}
+
+test("the setup video's page says so while there is no video, and shows it with its captions once there is", async () => {
+  const env = newEnv();
+  const empty = await fetchWith(env, `https://${DOMAIN}/setup-video`);
+  assert.equal(empty.status, 200);
+  assert.match(empty.headers.get("content-type"), /^text\/html/);
+  assert.equal(empty.headers.get("content-security-policy"), "default-src 'none'; style-src 'unsafe-inline'; media-src 'self'");
+  const emptyText = await empty.text();
+  assert.match(emptyText, /not available yet/);
+  assert.ok(!emptyText.includes("<video"));
+  assert.equal((await fetchWith(env, `https://${DOMAIN}/setup-video.mp4`)).status, 404, "no video, no file");
+
+  await env.BUCKET.put(VIDEO_KEY, new Uint8Array(100));
+  const withVideo = await (await fetchWith(env, `https://${DOMAIN}/setup-video`)).text();
+  assert.match(withVideo, /<video controls playsinline preload="metadata" src="\/setup-video\.mp4">/);
+  assert.ok(!withVideo.includes("<track"), "no captions file, no captions");
+  assert.ok(!withVideo.includes("<script"), "the page runs nothing");
+
+  await env.BUCKET.put(CAPTIONS_KEY, "WEBVTT\n");
+  const withCaptions = await (await fetchWith(env, `https://api.${DOMAIN}/setup-video`)).text();
+  assert.match(withCaptions, /<track kind="captions" srclang="en" label="English" src="\/setup-video\.vtt" default>/);
+  assert.equal(setupVideoPage({ hasVideo: false, hasCaptions: true }).includes("<track"), false, "captions belong to a video");
+  assert.equal((await call(env, "POST", "/setup-video")).status, 404, "the page is only read");
+});
+
+test("the setup video is given whole or in the piece a phone asks for, and nothing else in the bucket is", async () => {
+  const env = newEnv();
+  const video = new Uint8Array(1000).map((_, i) => i % 251);
+  await env.BUCKET.put(VIDEO_KEY, video);
+  await env.BUCKET.put(CAPTIONS_KEY, "WEBVTT\n\n00:00.000 --> 00:02.000\nWelcome\n");
+
+  const whole = await fetchWith(env, `https://${DOMAIN}/setup-video.mp4`);
+  assert.equal(whole.status, 200);
+  assert.equal(whole.headers.get("content-type"), "video/mp4");
+  assert.equal(whole.headers.get("accept-ranges"), "bytes");
+  assert.equal(whole.headers.get("content-length"), "1000");
+  assert.deepEqual(new Uint8Array(await whole.arrayBuffer()), video);
+
+  // What an iPhone asks first: the first two bytes.
+  const first = await fetchWith(env, `https://${DOMAIN}/setup-video.mp4`, { range: "bytes=0-1" });
+  assert.equal(first.status, 206);
+  assert.equal(first.headers.get("content-range"), "bytes 0-1/1000");
+  assert.equal(first.headers.get("content-length"), "2");
+  assert.deepEqual(new Uint8Array(await first.arrayBuffer()), video.slice(0, 2));
+
+  const tail = await fetchWith(env, `https://${DOMAIN}/setup-video.mp4`, { range: "bytes=900-" });
+  assert.equal(tail.status, 206);
+  assert.equal(tail.headers.get("content-range"), "bytes 900-999/1000");
+  assert.deepEqual(new Uint8Array(await tail.arrayBuffer()), video.slice(900));
+
+  assert.equal((await fetchWith(env, `https://${DOMAIN}/setup-video.mp4`, { range: "bytes=5000-" })).status, 416);
+
+  const captions = await fetchWith(env, `https://${DOMAIN}/setup-video.vtt`);
+  assert.match(captions.headers.get("content-type"), /^text\/vtt/);
+  assert.match(await captions.text(), /^WEBVTT/);
+
+  // Only the two fixed files: a registration or waiting mail cannot be read by its path.
+  const phone = await newPhone();
+  assert.equal((await register(env, phone)).status, 201);
+  const regKey = [...env.BUCKET.store.keys()].find((k) => k.startsWith("reg/"));
+  for (const path of [`/${regKey}`, `/public/setup-video.mp4`, `/setup-video.mp4/../${regKey}`, "/usage"]) {
+    const reply = await fetchWith(env, `https://${DOMAIN}${path}`);
+    assert.ok(reply.status === 404 || reply.status === 401, path);
+  }
 });
