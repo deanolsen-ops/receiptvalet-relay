@@ -1,12 +1,13 @@
 // The privacy page of Receipt Valet, served by the relay Worker at https://receiptvalet.email/privacy.
 //
-// The wording was approved by the operator (K Dean Olsen MD) on Nov 22, 2026. Every statement here
+// The wording was approved by the operator (K Dean Olsen MD) on Nov 22, 2026; the paragraph about
+// the email to the operator was added on Dec 27, 2026 with the alerts in worker.js. Every statement here
 // is about what worker.js and the app do: when either changes, change this page and its date too.
 // What it says about Anthropic was read on Anthropic's own pages on Nov 22, 2026 (API inputs and
 // outputs deleted within 30 days except to enforce its usage policy or comply with the law; not
 // used for training by default).
 
-export const PRIVACY_EFFECTIVE = "November 22, 2026";
+export const PRIVACY_EFFECTIVE = "December 27, 2026";
 export const OPERATOR = "K Dean Olsen MD";
 export const CONTACT = "kdeanolsen@icloud.com";
 
@@ -57,6 +58,7 @@ ${published}
 <p>If you allow it, the app sends each receipt to Claude, an AI service run by Anthropic, to read the date, amount and category. What is sent: a picture of the receipt and, for PDF and email receipts, their text. A receipt can show your name, an address and the last digits of a card.</p>
 <p>The receipt travels through the receipts service, which passes it on and does not store it. Anthropic states that it deletes API inputs and outputs within 30 days, unless it must keep them longer to enforce its usage policy or to comply with the law, and that it does not use them to train its models.</p>
 <p>The service counts how many receipts each address has had read in the current month and the total cost of all reads. The per-address counts are deleted after the month ends.</p>
+<p>When one address has had most or all of its reads for the month, or the month's total cost nears its limit, the service sends the operator an email with that address, its count and the month's totals. The email contains nothing from a receipt. It stays in the operator's mailbox.</p>
 <p>You can switch Claude off at any time in Profile. Receipts are then read on your phone only.</p>
 
 <h2>Pictures in emailed receipts</h2>

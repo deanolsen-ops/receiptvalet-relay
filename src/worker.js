@@ -10,6 +10,9 @@
 //      request; the Worker fixes the model, its effort and the length of the answer, adds the operator's
 //      Anthropic key, passes Anthropic's answer back, and counts what the read cost.
 //   5. Anyone can read the privacy page (GET /privacy; its words are in privacy.js).
+//   6. The operator is told by email when one address has had many reads in a month, or when the
+//      month's budget for Claude is running out (see "Alerts"). The email holds an address and
+//      counts, and nothing of a receipt.
 //
 // What it must never do
 //   - Store a readable email or receipt, or any part of one (sender, subject, body, picture).
@@ -66,6 +69,11 @@ export const INPUT_MICRODOLLARS_PER_TOKEN = 2;
 export const OUTPUT_MICRODOLLARS_PER_TOKEN = 10;
 /** Charged when an answer arrives without its token counts, so that such reads are not free. */
 export const UNCOUNTED_READ_MICRODOLLARS = 15_000;
+/** The operator gets an email when one address reaches each of these numbers of reads in a month
+ *  (Dean, Dec 27, 2026: "some sort of alarm system that would let me know if anyone is using that much"). */
+export const PHONE_ALERT_READS = [45, READS_PER_PHONE];
+/** ... and when the month's cost for all addresses together passes each of these shares of the cap. */
+export const BUDGET_ALERT_PERCENTS = [50, 80, 100];
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION = "2023-06-01";
 
@@ -355,6 +363,88 @@ async function counter(env, key) {
 
 const whole = (value) => (Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
 
+// ---------------------------------------------------------------------------------------------
+// Alerts: an email to the operator, with an address and counts and nothing of a receipt
+// ---------------------------------------------------------------------------------------------
+
+const dollars = (microdollars) => `$${(microdollars / 1_000_000).toFixed(2)}`;
+
+/**
+ * The emails one counted read gives rise to: usually none. A mark is passed when the count was
+ * below it before this read and is at or above it after, so each mark is reported once a month
+ * (two reads at the very same moment could report one twice).
+ * @returns {{subject: string, text: string}[]}
+ */
+export function alertsFor({ address, month, readsBefore, readsAfter, spentBefore, spentAfter, totalReads }) {
+  const alerts = [];
+  const state = `Month ${month} (UTC), all addresses together: ${totalReads} reads, ${dollars(spentAfter)} of ${dollars(MONTHLY_CAP_MICRODOLLARS)} used.`;
+  const footer = "This email was sent by the receipts service. It holds counts only, and nothing of any receipt.";
+  for (const mark of PHONE_ALERT_READS) {
+    if (!(readsBefore < mark && readsAfter >= mark)) continue;
+    const atLimit = mark >= READS_PER_PHONE;
+    alerts.push({
+      subject: atLimit
+        ? `Receipt Valet: ${address} has used all ${READS_PER_PHONE} Claude reads for the month`
+        : `Receipt Valet: ${address} has had ${readsAfter} Claude reads this month`,
+      text: [
+        `${address} has had ${readsAfter} of its ${READS_PER_PHONE} Claude reads for the month.`,
+        atLimit ? "Until the month ends its receipts are read on the phone only." : `You will hear again if it reaches ${READS_PER_PHONE}.`,
+        state,
+        footer,
+      ].join("\n\n"),
+    });
+  }
+  for (const percent of BUDGET_ALERT_PERCENTS) {
+    const mark = (MONTHLY_CAP_MICRODOLLARS * percent) / 100;
+    if (!(spentBefore < mark && spentAfter >= mark)) continue;
+    alerts.push({
+      subject: percent >= 100
+        ? "Receipt Valet: this month's budget for Claude is used up"
+        : `Receipt Valet: ${percent}% of this month's budget for Claude is used`,
+      text: [
+        state,
+        percent >= 100
+          ? "Until the month ends every phone reads its receipts alone. To change that, raise MONTHLY_CAP_MICRODOLLARS in the relay and deploy."
+          : "When the budget is used up, every phone reads its receipts alone until the month ends.",
+        footer,
+      ].join("\n\n"),
+    });
+  }
+  return alerts;
+}
+
+/** Sends one email to the operator. Answers "" when it went, else the kind of failure. Never throws. */
+async function sendAlert(env, alert) {
+  if (!env.ALERTS || !env.ALERT_TO) return "alerts_not_configured";
+  try {
+    await env.ALERTS.send({ from: `alerts@${env.DOMAIN}`, to: env.ALERT_TO, subject: alert.subject, text: alert.text });
+    return "";
+  } catch (error) {
+    return String(error?.code ?? "alert_failed");
+  }
+}
+
+/** A way for the operator to see that the alert email works: POST /alert-test with the invite code. */
+async function alertTest(request, env) {
+  if (env.REGISTER_LIMITER) {
+    const { success } = await env.REGISTER_LIMITER.limit({ key: request.headers.get("cf-connecting-ip") ?? "unknown" });
+    if (!success) return fail(429, "too_many_attempts");
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return fail(400, "bad_request");
+  }
+  if (!env.INVITE_CODE || !(await sameSecret(String(body?.invite ?? ""), env.INVITE_CODE))) return fail(403, "wrong_invite_code");
+  const failure = await sendAlert(env, {
+    subject: "Receipt Valet: a test of the alert email",
+    text: "This is a test. The receipts service can reach you by email.\n\nIt will write when one address reaches "
+      + `${PHONE_ALERT_READS.join(" or ")} Claude reads in a month, and when ${BUDGET_ALERT_PERCENTS.join("%, ")}% of the month's budget is used.`,
+  });
+  return failure ? json({ error: "alert_failed", kind: failure }, 502) : json({ sent: true });
+}
+
 async function readWithClaude(request, env, local, now) {
   if (!env.ANTHROPIC_API_KEY) return fail(503, "claude_not_configured");
 
@@ -409,11 +499,19 @@ async function readWithClaude(request, env, local, now) {
   const total = await counter(env, totalKey);
   const phone = await counter(env, phoneKey);
   const reads = whole(phone.reads) + 1;
-  await env.BUCKET.put(totalKey, JSON.stringify({
-    microdollars: whole(total.microdollars) + costMicrodollars(answer?.usage),
-    reads: whole(total.reads) + 1,
-  }));
+  const spent = whole(total.microdollars) + costMicrodollars(answer?.usage);
+  await env.BUCKET.put(totalKey, JSON.stringify({ microdollars: spent, reads: whole(total.reads) + 1 }));
   await env.BUCKET.put(phoneKey, JSON.stringify({ reads }));
+
+  // Tell the operator when this read passed a mark. An email that cannot be sent changes nothing
+  // for the phone: the read is done and counted.
+  for (const alert of alertsFor({
+    address: `${local}@${env.DOMAIN}`, month: monthOf(now),
+    readsBefore: whole(phone.reads), readsAfter: reads,
+    spentBefore: whole(total.microdollars), spentAfter: spent, totalReads: whole(total.reads) + 1,
+  })) {
+    await sendAlert(env, alert);
+  }
   return json({ answer, reads, readsLimit: READS_PER_PHONE });
 }
 
@@ -438,6 +536,7 @@ async function handleRequest(request, env) {
   }
 
   if (pathname === "/register" && method === "POST") return register(request, env);
+  if (pathname === "/alert-test" && method === "POST") return alertTest(request, env);
 
   if (pathname === "/read" && method === "POST") {
     const local = await authenticate(request, env);
